@@ -1,6 +1,42 @@
 #include "frame_server.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <limits.h>
+
+#define DEFAULT_FACE_DETECT_MODEL "seeta_fd_frontal_v1.0.bin"
+
+// Resolve the face detection model to an absolute path so the generated
+// face_detection script works from any directory. FACE_DETECT_MODEL overrides
+// the default (a file in the current directory). Returns false if the model
+// file cannot be opened: facedetect crashes without it.
+static bool resolve_face_detect_model(std::string &model_path)
+{
+	const char* env_model = getenv("FACE_DETECT_MODEL");
+	const char* model = (env_model && *env_model) ? env_model : DEFAULT_FACE_DETECT_MODEL;
+
+	FILE* model_file = fopen(model, "rb");
+	if(!model_file) {
+		printf("face detection model '%s' not found (set FACE_DETECT_MODEL to its path)\n", model);
+		return false;
+	}
+	fclose(model_file);
+
+#ifdef _WIN32
+	char full_path[_MAX_PATH];
+	if(_fullpath(full_path, model, _MAX_PATH))
+		model_path = full_path;
+	else
+		model_path = model;
+#else
+	char full_path[PATH_MAX];
+	if(realpath(model, full_path))
+		model_path = full_path;
+	else
+		model_path = model;
+#endif
+	return true;
+}
 
 
 int main(int argc, char** argv)
@@ -56,7 +92,9 @@ int main(int argc, char** argv)
 		RGBHistogram &global_hist = local_server.get_global_histogram();
 		global_hist.init_frame_selection();		
 
-		if(!global_hist.generate_face_detection_script("seeta_fd_frontal_v1.0.bin"))		
+		std::string model_path;
+		if(!resolve_face_detect_model(model_path) ||
+		   !global_hist.generate_face_detection_script(model_path))
 			printf("face detection script error!\n");
 		
 	}
