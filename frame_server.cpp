@@ -36,17 +36,20 @@ FrameServer::~FrameServer(void)
 
 	//printf("free buffer\n");
 	if(pFrameRGB != nullptr)
-		av_free(pFrameRGB);
+		av_frame_free(&pFrameRGB);
 
 	//printf("free pFrameRGB\n");
 	// Free the YUV frame
 	if(pFrame != nullptr)
-		av_free(pFrame);
+		av_frame_free(&pFrame);
 
 	//printf("free pFrame\n");
-	// Close the codec
+	// Free the codec context: Parse() allocates it, from the stream's parameters.
 	if(pCodecCtx != nullptr)
-		avcodec_close(pCodecCtx);
+		avcodec_free_context(&pCodecCtx);
+
+	if(sws_ctx != nullptr)
+		sws_freeContext(sws_ctx);
 
 	//printf("free pCodecCtx\n");
 	// Close the video file
@@ -83,8 +86,8 @@ int FrameServer::Parse(std::string _video_file, int mode, uint32_t select_frames
 	AVDictionary    *optionsDict = NULL;
 	struct SwsContext      *sws_ctx = NULL;*/
 
-	// Register all formats and codecs
-	av_register_all();
+	// (FFmpeg 4 and later register the formats and codecs themselves:
+	// av_register_all() is gone.)
 
 	// Open video file
 	if(avformat_open_input(&pFormatCtx, video_file.c_str(), NULL, NULL)!=0)
@@ -100,22 +103,25 @@ int FrameServer::Parse(std::string _video_file, int mode, uint32_t select_frames
 	// Find the first video stream
 	videoStream=-1;
 	for(size_t i=0; i<pFormatCtx->nb_streams; i++)
-		if(pFormatCtx->streams[i]->codec->codec_type==AVMEDIA_TYPE_VIDEO) {
+		if(pFormatCtx->streams[i]->codecpar->codec_type==AVMEDIA_TYPE_VIDEO) {
 			videoStream=i;
 			break;
 		}
 		if(videoStream==-1)
 			return -1; // Didn't find a video stream
 
-		// Get a pointer to the codec context for the video stream
-		pCodecCtx=pFormatCtx->streams[videoStream]->codec;
-
-		// Find the decoder for the video stream
-		pCodec=avcodec_find_decoder(pCodecCtx->codec_id);
+		// Find the decoder for the video stream, and make a codec context for
+		// it from the stream's parameters (streams have no codec context of
+		// their own since FFmpeg 5).
+		pCodec=avcodec_find_decoder(pFormatCtx->streams[videoStream]->codecpar->codec_id);
 		if(pCodec==NULL) {
 			fprintf(stderr, "Unsupported codec!\n");
 			return -1; // Codec not found
 		}
+		pCodecCtx=avcodec_alloc_context3(pCodec);
+		if(pCodecCtx==NULL ||
+			avcodec_parameters_to_context(pCodecCtx, pFormatCtx->streams[videoStream]->codecpar)<0)
+			return -1;
 		// Open codec
 		if(avcodec_open2(pCodecCtx, pCodec, &optionsDict)<0)
 			return -1; // Could not open codec
@@ -140,15 +146,17 @@ int FrameServer::Parse(std::string _video_file, int mode, uint32_t select_frames
 			fwrite(&word_out,sizeof(word_out),1,stream_info);			
 			word_out = pFormatCtx->streams[videoStream]->duration;
 			fwrite(&word_out,sizeof(word_out),1,stream_info);
-			word_out = pCodecCtx->coded_width;
+			// The frame size (video_stat reads it back): coded_width and
+			// coded_height are only known here once frames are decoded.
+			word_out = pCodecCtx->coded_width ? pCodecCtx->coded_width : pCodecCtx->width;
 			fwrite(&word_out,sizeof(word_out),1,stream_info);
-			word_out = pCodecCtx->coded_height;
+			word_out = pCodecCtx->coded_height ? pCodecCtx->coded_height : pCodecCtx->height;
 			fwrite(&word_out,sizeof(word_out),1,stream_info);
 			fclose(stream_info);
 		}
 		// Determine required buffer size and allocate buffer
-		numBytes=avpicture_get_size(AV_PIX_FMT_RGB24, pCodecCtx->width,
-			pCodecCtx->height);
+		numBytes=av_image_get_buffer_size(AV_PIX_FMT_RGB24, pCodecCtx->width,
+			pCodecCtx->height, 1);
 		buffer=(uint8_t *)av_malloc((numBytes<<1)*sizeof(uint8_t));
 
 		sws_ctx =
@@ -168,10 +176,8 @@ int FrameServer::Parse(std::string _video_file, int mode, uint32_t select_frames
 
 			frame_data_size = pCodecCtx->width * pCodecCtx->height * 3;
 		// Assign appropriate parts of buffer to image planes in pFrameRGB
-		// Note that pFrameRGB is an AVFrame, but AVFrame is a superset
-		// of AVPicture
-		avpicture_fill((AVPicture *)pFrameRGB, buffer, AV_PIX_FMT_RGB24,
-			pCodecCtx->width, pCodecCtx->height);
+		av_image_fill_arrays(pFrameRGB->data, pFrameRGB->linesize, buffer, AV_PIX_FMT_RGB24,
+			pCodecCtx->width, pCodecCtx->height, 1);
 
 		//AllocateBlockBuffer(pCodecCtx->height,pCodecCtx->width);
 
@@ -311,20 +317,26 @@ void FrameServer::ReadStream(std::vector<uint64> &frame_start, int mode) {
 	bool converted = false;
 	uint32_t rank = 0;
 
-	while(av_read_frame(pFormatCtx, &packet)>=0) {
+	// Set where mode 4 has written every frame it wants.
+	bool stop_reading = false;
+
+	while(!stop_reading && av_read_frame(pFormatCtx, &packet)>=0) {
 		// Is this a packet from the video stream?
 		if(packet.stream_index==videoStream) {
 			//fwrite(&packet,sizeof(AVPacket),1,packet_file);
-			// Decode video frame
-			avcodec_decode_video2(pCodecCtx, pFrame, &frameFinished, &packet);
+			// Decode video frame: the decoder takes the packet, then gives
+			// back as many frames as are ready (none or several).
+			int decode_status = avcodec_send_packet(pCodecCtx, &packet);
 
 			if(begin) {
 				frame_start.push_back(packet.pts);
 				begin = false;
 			}
 
-			// Did we get a video frame?
-			if(frameFinished) {
+			// Each video frame the decoder has ready
+			while(!stop_reading && decode_status >= 0 &&
+				(decode_status = avcodec_receive_frame(pCodecCtx, pFrame)) >= 0) {
+				frameFinished = 1;
 				// Convert the image from its native format to RGB
 				int result = sws_scale
 				(
@@ -381,8 +393,10 @@ void FrameServer::ReadStream(std::vector<uint64> &frame_start, int mode) {
 							sprintf(file_name_out,"dump/frame%05d_%02u.bmp",i,rank);
 							WriteBitmap(std::string(file_name_out),pCodecCtx->width,pCodecCtx->height,3,frame_pointer.rgb_ptr);
 
-							if(end_of_read && end_of_read_thumb)
+							if(end_of_read && end_of_read_thumb) {
+								stop_reading = true;
 								break;
+							}
 						}
 
 						if(global_rgb_hist_.save_this_frame_thumb(i,end_of_read_thumb, rank))
@@ -395,8 +409,10 @@ void FrameServer::ReadStream(std::vector<uint64> &frame_start, int mode) {
 							sprintf(file_name_out,"dumpt/frame%05d_%02u.bmp",i,rank);
 							WriteBitmap(std::string(file_name_out),pCodecCtx->width,pCodecCtx->height,3,frame_pointer.rgb_ptr);
 
-							if(end_of_read && end_of_read_thumb)
+							if(end_of_read && end_of_read_thumb) {
+								stop_reading = true;
 								break;
+							}
 						}
 					}
 					else if(!(i % 100))
@@ -414,7 +430,7 @@ void FrameServer::ReadStream(std::vector<uint64> &frame_start, int mode) {
 		}
 
 		// Free the packet that was allocated by av_read_frame
-		av_free_packet(&packet);
+		av_packet_unref(&packet);
 		packet_count++;
 	}
 }

@@ -13,6 +13,7 @@ extern "C" {
 #include <libavformat/avio.h>
 #include <libswscale/swscale.h>
 #include <libavutil/avstring.h>
+#include <libavutil/imgutils.h>
 }
 
 
@@ -22,7 +23,7 @@ struct VideoStreamState {
 	//int i;
 	int	videoStream;
 	AVCodecContext* pCodecCtx;
-	AVCodec* pCodec;
+	const AVCodec* pCodec;
 	AVFrame* pFrame; 
 	AVFrame* pFrameRGB;
 	AVPacket packet;
@@ -76,7 +77,7 @@ private:
 	//int i;
 	int	videoStream;
 	AVCodecContext* pCodecCtx;
-	AVCodec* pCodec;
+	const AVCodec* pCodec;
 	AVFrame* pFrame; 
 	AVFrame* pFrameRGB;
 	AVPacket packet;
