@@ -9,6 +9,14 @@
 #include <cstdlib>
 #include <numeric>
 #include "frame_server.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 
 
@@ -216,9 +224,6 @@ static std::vector<double> class_weights_setting()
 	return weights;
 }
 
-// The fast_class model (FAST_CLASS_MODEL, or fast_class_4class.bin in the
-// current directory). Without it, frames are scored on colour alone, as
-// before.
 #ifdef VIDEOPARSER_FAST_CLASS
 void RGBHistogram::start_class_thread()
 {
@@ -272,16 +277,43 @@ void RGBHistogram::class_thread_main()
 }
 #endif
 
+// The directory of this program (with its last slash), its links followed.
+static std::string program_directory()
+{
+#ifdef _WIN32
+	char path[MAX_PATH];
+	DWORD length = GetModuleFileNameA(NULL, path, MAX_PATH);
+	std::string program(path, length < MAX_PATH ? length : 0);
+#else
+	char path[4096];
+	ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
+	std::string program(path, length > 0 ? (size_t)length : 0);
+#endif
+	size_t slash = program.find_last_of("/\\");
+	return slash == std::string::npos ? std::string() : program.substr(0, slash + 1);
+}
+
+// The fast_class model: FAST_CLASS_MODEL, or else fast_class_4class.bin in
+// the current directory or, failing that, next to this program. Without
+// it, frames are scored on colour alone, as before.
 void RGBHistogram::load_class_model()
 {
 	class_model_loaded_ = false;
 #ifdef VIDEOPARSER_FAST_CLASS
 	const char* env_model = getenv("FAST_CLASS_MODEL");
-	const char* model = (env_model && *env_model) ? env_model : "fast_class_4class.bin";
+	std::string model = (env_model && *env_model) ? env_model : "fast_class_4class.bin";
 	std::string error;
 
+	if(!(env_model && *env_model)) {
+		FILE* here = fopen(model.c_str(), "rb");
+		if(here)
+			fclose(here);
+		else if(!program_directory().empty())
+			model = program_directory() + model;
+	}
+
 	if(!class_model_.load(model, error)) {
-		printf("fast_class model '%s' not loaded (%s): frames are scored on colour only\n", model, error.c_str());
+		printf("fast_class model '%s' not loaded (%s): frames are scored on colour only\n", model.c_str(), error.c_str());
 		return;
 	}
 
@@ -289,7 +321,7 @@ void RGBHistogram::load_class_model()
 
 	if(class_model_.classes() != class_weights_.size()) {
 		printf("fast_class model '%s' has %u classes, not %u: frames are scored on colour only\n",
-			model, class_model_.classes(), (unsigned)class_weights_.size());
+			model.c_str(), class_model_.classes(), (unsigned)class_weights_.size());
 		return;
 	}
 
@@ -300,7 +332,7 @@ void RGBHistogram::load_class_model()
 
 	class_model_loaded_ = true;
 	start_class_thread();
-	printf("fast_class model '%s': every %u. frame classified; class weights", model, class_step_);
+	printf("fast_class model '%s': every %u. frame classified; class weights", model.c_str(), class_step_);
 	for(size_t c = 0; c < class_weights_.size(); ++c)
 		printf(" %g", class_weights_[c]);
 	printf("\n");
