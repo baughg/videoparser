@@ -5,6 +5,9 @@
 #include <string.h>
 #include <algorithm>
 #include <fstream>
+#include <cmath>
+#include <cstdlib>
+#include <numeric>
 #include "frame_server.h"
 
 
@@ -17,6 +20,9 @@ RGBHistogram::RGBHistogram(void)
 
 RGBHistogram::~RGBHistogram(void)
 {
+#ifdef VIDEOPARSER_FAST_CLASS
+	finish_class_thread();
+#endif
 }
 
 void RGBHistogram::init()
@@ -171,6 +177,134 @@ void RGBHistogram::init_frame_scoring()
 	frame_no_ = 0;
 	score_height_ = histogram_file_header_.height - 1;
 	score_width_ = histogram_file_header_.width - 1;
+	frame_dark_.assign(frame_scores_.size(), 0);
+	class_value_.clear();
+	class_best_.clear();
+	class_scores_applied_ = false;
+	load_class_model();
+}
+
+// The class weights: what a frame of each class adds to its score, class 1
+// first. Class 2 counts most, then class 1, then class 3; class 4 adds
+// nothing. FAST_CLASS_WEIGHTS overrides them, e.g. "0.6,1,0.3,0".
+static std::vector<double> class_weights_setting()
+{
+	std::vector<double> weights = {0.6, 1.0, 0.3, 0.0};
+	const char* setting = getenv("FAST_CLASS_WEIGHTS");
+
+	if(setting && *setting) {
+		std::vector<double> parsed;
+		const char* p = setting;
+		char* end = nullptr;
+
+		while(*p) {
+			double value = strtod(p, &end);
+			if(end == p)
+				break;
+			parsed.push_back(value);
+			p = end;
+			while(*p == ',' || *p == ' ')
+				++p;
+		}
+
+		if(parsed.size() == weights.size())
+			weights = parsed;
+		else
+			printf("FAST_CLASS_WEIGHTS '%s' ignored: it needs %u numbers\n", setting, (unsigned)weights.size());
+	}
+
+	return weights;
+}
+
+// The fast_class model (FAST_CLASS_MODEL, or fast_class_4class.bin in the
+// current directory). Without it, frames are scored on colour alone, as
+// before.
+#ifdef VIDEOPARSER_FAST_CLASS
+void RGBHistogram::start_class_thread()
+{
+	finish_class_thread();
+	class_queue_.clear();
+	class_input_done_ = false;
+	class_width_ = histogram_file_header_.width;
+	class_height_ = histogram_file_header_.height;
+	class_thread_ = std::thread(&RGBHistogram::class_thread_main, this);
+}
+
+// Ends the classifier thread once it has classified every frame queued.
+void RGBHistogram::finish_class_thread()
+{
+	if(!class_thread_.joinable())
+		return;
+
+	{
+		std::lock_guard<std::mutex> lock(class_mutex_);
+		class_input_done_ = true;
+	}
+	class_queued_.notify_all();
+	class_thread_.join();
+}
+
+void RGBHistogram::class_thread_main()
+{
+	for(;;) {
+		std::vector<uint8_t> frame;
+		{
+			std::unique_lock<std::mutex> lock(class_mutex_);
+			class_queued_.wait(lock, [this] { return !class_queue_.empty() || class_input_done_; });
+
+			if(class_queue_.empty())
+				return;
+
+			frame.swap(class_queue_.front());
+			class_queue_.pop_front();
+		}
+		class_taken_.notify_one();
+
+		std::vector<float> probabilities = class_model_.classify(frame.data(), class_width_, class_height_, (size_t)class_width_ * 3);
+		double value = 0.0;
+
+		for(size_t c = 0; c < probabilities.size(); ++c)
+			value += class_weights_[c] * probabilities[c];
+
+		class_value_.push_back((float)value);
+		class_best_.push_back((uint8_t)GB::best_class(probabilities));
+	}
+}
+#endif
+
+void RGBHistogram::load_class_model()
+{
+	class_model_loaded_ = false;
+#ifdef VIDEOPARSER_FAST_CLASS
+	const char* env_model = getenv("FAST_CLASS_MODEL");
+	const char* model = (env_model && *env_model) ? env_model : "fast_class_4class.bin";
+	std::string error;
+
+	if(!class_model_.load(model, error)) {
+		printf("fast_class model '%s' not loaded (%s): frames are scored on colour only\n", model, error.c_str());
+		return;
+	}
+
+	class_weights_ = class_weights_setting();
+
+	if(class_model_.classes() != class_weights_.size()) {
+		printf("fast_class model '%s' has %u classes, not %u: frames are scored on colour only\n",
+			model, class_model_.classes(), (unsigned)class_weights_.size());
+		return;
+	}
+
+	const char* step = getenv("FAST_CLASS_STEP");
+	class_step_ = 15;
+	if(step && atoi(step) > 0)
+		class_step_ = (uint32_t)atoi(step);
+
+	class_model_loaded_ = true;
+	start_class_thread();
+	printf("fast_class model '%s': every %u. frame classified; class weights", model, class_step_);
+	for(size_t c = 0; c < class_weights_.size(); ++c)
+		printf(" %g", class_weights_[c]);
+	printf("\n");
+#endif
 }
 
 void RGBHistogram::init_frame_selection()
@@ -486,9 +620,15 @@ bool sort_by_frame_no(const Colour::frame_rank &lhs, const Colour::frame_rank &r
 
 void RGBHistogram::select_best_frames(const uint32_t frames_chosen)
 {
-	if(!frames_chosen)
+	if(!frames_chosen) {
+		// No frames for face detection: thumb then writes only the
+		// thumbnail frames.
+		frame_ranks_.clear();
+		remove("frame_rank.dat");
 		return;
+	}
 
+	apply_class_scores();
 	std::sort(frame_scores_.begin(),frame_scores_.end(),sort_by_score);
 	uint32_t last_frame = ~0;
 	uint32_t frame_distance = 0;
@@ -542,6 +682,7 @@ void RGBHistogram::select_best_frames(const uint32_t frames_chosen)
 		frame_ranks_[f].frame = frame_selected_[f].frame;
 	} 
 
+	report_selected_classes(frame_ranks_, "frames");
 	std::sort(frame_ranks_.begin(),frame_ranks_.end(),sort_by_frame_no);
 	save_frame_rank();
 }
@@ -551,6 +692,7 @@ void RGBHistogram::select_best_frames_thumb(const uint32_t frames_chosen)
 	if(!frames_chosen)
 		return;
 
+	apply_class_scores();
 	std::sort(frame_scores_.begin(),frame_scores_.end(),sort_by_score);
 	uint32_t last_frame = ~0;
 	uint32_t frame_distance = 0;
@@ -604,6 +746,7 @@ void RGBHistogram::select_best_frames_thumb(const uint32_t frames_chosen)
 		frame_ranks_thumb_[f].frame = frame_selected_thumb_[f].frame;
 	} 
 
+	report_selected_classes(frame_ranks_thumb_, "thumbnail frames");
 	std::sort(frame_ranks_thumb_.begin(),frame_ranks_thumb_.end(),sort_by_frame_no);
 	save_frame_rank(true);
 }
@@ -1034,6 +1177,10 @@ bool  RGBHistogram::save_frame_rank(bool thumb)
 
 bool RGBHistogram::score(uint8_t* rgb_ptr, uint32_t count)
 {
+	if(frame_no_ >= frame_scores_.size())
+		return false;
+
+	const uint8_t* frame_rgb = rgb_ptr;
 	Colour::rgba* p_rgba = (Colour::rgba*)rgb_ptr;
 	Colour::rgba colour;
 	colour.a = 0;
@@ -1106,9 +1253,110 @@ bool RGBHistogram::score(uint8_t* rgb_ptr, uint32_t count)
 
 	frame_scores_[frame_no_].frame = frame_no_;
 	frame_scores_[frame_no_].score = log_prob + (double)colour_grad;
+	frame_dark_[frame_no_] = intensity < 50;
+
+#ifdef VIDEOPARSER_FAST_CLASS
+	// Every class_step_-th frame goes to the classifier thread, which works
+	// out its class weight: the weights of the classes, each times its
+	// probability. apply_class_scores adds it to the scores of that frame
+	// and its neighbours. A few frames may wait; past that, decoding waits
+	// for the classifier.
+	if(class_model_loaded_ && !(frame_no_ % class_step_)) {
+		const size_t bytes = (size_t)class_width_ * class_height_ * 3;
+		std::vector<uint8_t> frame(frame_rgb, frame_rgb + bytes);
+		{
+			std::unique_lock<std::mutex> lock(class_mutex_);
+			class_taken_.wait(lock, [this] { return class_queue_.size() < 4; });
+			class_queue_.push_back(std::move(frame));
+		}
+		class_queued_.notify_one();
+	}
+#else
+	(void)frame_rgb;
+#endif
 
 	frame_no_++;
 	return found_colour;
+}
+
+// Weight (0 to 1) of the classified frame nearest to frame, and its class.
+static size_t nearest_classified(uint32_t frame, uint32_t step, size_t classified)
+{
+	size_t k = (frame + step / 2) / step;
+	return k < classified ? k : classified - 1;
+}
+
+// With fast_class, a frame's score becomes
+//   CLASS_SCALE * class weight + colour rank
+// where the colour rank (0 to 1) is where the frame's colour score comes
+// among the video's frames. The class weight counts twice as much as the
+// colour, so a class 2 frame beats any class 4 frame, and mostly beats the
+// class 1 and 3 frames too, but the colour still picks among frames of the
+// same class. Dark frames get no class weight, as they get no colour
+// gradient.
+void RGBHistogram::apply_class_scores()
+{
+#ifdef VIDEOPARSER_FAST_CLASS
+	finish_class_thread();
+#endif
+	if(class_scores_applied_ || class_value_.empty())
+		return;
+
+	class_scores_applied_ = true;
+	const double CLASS_SCALE = 2.0;
+	const uint32_t scored = frame_no_ < frame_scores_.size() ? frame_no_ : (uint32_t)frame_scores_.size();
+
+	std::vector<uint32_t> order(scored);
+	std::iota(order.begin(), order.end(), 0);
+	std::sort(order.begin(), order.end(), [this](uint32_t a, uint32_t b) {
+		return frame_scores_[a].score < frame_scores_[b].score;
+	});
+
+	std::vector<double> colour_rank(scored, 0.0);
+	for(uint32_t r = 0; r < scored; ++r)
+		colour_rank[order[r]] = scored > 1 ? (double)r / (double)(scored - 1) : 1.0;
+
+	std::vector<uint32_t> class_frames(class_weights_.size() + 1, 0);
+
+	for(uint32_t f = 0; f < (uint32_t)frame_scores_.size(); ++f) {
+		Colour::frame_score &frame = frame_scores_[f];
+
+		if(frame.frame != f)
+			continue;
+
+		if(f >= scored) {
+			frame.score = -1.0;
+			continue;
+		}
+
+		size_t k = nearest_classified(f, class_step_, class_value_.size());
+		double value = frame_dark_[f] ? 0.0 : class_value_[k];
+		frame.score = CLASS_SCALE * value + colour_rank[f];
+	}
+
+	for(size_t k = 0; k < class_best_.size(); ++k)
+		class_frames[class_best_[k]]++;
+
+	printf("fast_class: %u frames classified; most likely class", (unsigned)class_best_.size());
+	for(size_t c = 1; c < class_frames.size(); ++c)
+		printf(" %u: %u", (unsigned)c, class_frames[c]);
+	printf("\n");
+}
+
+void RGBHistogram::report_selected_classes(const std::vector<Colour::frame_rank> &ranks, const char* what)
+{
+	if(class_best_.empty())
+		return;
+
+	std::vector<uint32_t> class_frames(class_weights_.size() + 1, 0);
+
+	for(size_t f = 0; f < ranks.size(); ++f)
+		class_frames[class_best_[nearest_classified(ranks[f].frame, class_step_, class_best_.size())]]++;
+
+	printf("fast_class: %u %s chosen; class", (unsigned)ranks.size(), what);
+	for(size_t c = 1; c < class_frames.size(); ++c)
+		printf(" %u: %u", (unsigned)c, class_frames[c]);
+	printf("\n");
 }
 
 

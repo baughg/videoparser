@@ -13,7 +13,7 @@ rm face_resize.sh
 rm face_album.sh
 echo running $1
 vdecoder hist $1
-vdecoder rank $1
+vdecoder rank $1 150
 mkdir dump
 mkdir dumpt
 vdecoder thumb $1

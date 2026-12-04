@@ -3,6 +3,14 @@
 
 #include "histogram.h"
 #include <string>
+#ifdef VIDEOPARSER_FAST_CLASS
+#include "fast_classifier.h"
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <utility>
+#endif
 
 namespace Colour
 {
@@ -134,6 +142,36 @@ protected:
 	uint32_t score_height_;
 	std::vector<Colour::frame_rank> frame_ranks_;
 	std::vector<Colour::frame_rank> frame_ranks_thumb_;
+	// What fast_class makes of the frames (see score): the class weight of
+	// every class_step_-th frame scored, its most likely class (0 when not
+	// classified) and which frames are too dark to be wanted.
+	void load_class_model();
+	void apply_class_scores();
+	void report_selected_classes(const std::vector<Colour::frame_rank> &ranks, const char* what);
+	bool class_model_loaded_ = false;
+	bool class_scores_applied_ = false;
+	uint32_t class_step_ = 15;
+	std::vector<double> class_weights_;
+	std::vector<float> class_value_;
+	std::vector<uint8_t> class_best_;
+	std::vector<uint8_t> frame_dark_;
+#ifdef VIDEOPARSER_FAST_CLASS
+	// The classifier runs on its own thread: score queues a copy of each
+	// frame to classify, and the thread fills class_value_ and class_best_
+	// in frame order. finish_class_thread waits for it.
+	void start_class_thread();
+	void finish_class_thread();
+	void class_thread_main();
+	GB::FastClassifier class_model_;
+	std::thread class_thread_;
+	std::mutex class_mutex_;
+	std::condition_variable class_queued_;
+	std::condition_variable class_taken_;
+	std::deque<std::vector<uint8_t>> class_queue_;
+	bool class_input_done_ = false;
+	uint32_t class_width_ = 0;
+	uint32_t class_height_ = 0;
+#endif
 };
 #endif
 

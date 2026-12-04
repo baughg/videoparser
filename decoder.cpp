@@ -61,6 +61,14 @@ int main(int argc, char** argv)
 	} 
 	else if(strcmp(mode.c_str(),"rank") == 0)
 	{
+		// rank <video> [frames]: how many frames to choose for face detection,
+		// which thumb writes to dump/ (150 for face detection). By default
+		// none: there is no face detection, and thumb writes only the
+		// thumbnail frames (dumpt/).
+		uint32_t select_frames = 0;
+		if(argc > 3)
+			select_frames = (uint32_t)strtoul(argv[3], nullptr, 10);
+
 		printf("rank frames...\n");
 		std::string hist_filename = "hist.dat";
 		FrameServer local_server;
@@ -68,7 +76,7 @@ int main(int argc, char** argv)
 		global_hist.load(hist_filename);
 		global_hist.init_frame_scoring();		
 
-		if (local_server.Parse(src_file, 3) != 0)
+		if (local_server.Parse(src_file, 3, select_frames) != 0)
 		{
 			printf("decode error!\n");
 		}

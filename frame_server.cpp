@@ -200,7 +200,7 @@ int FrameServer::Parse(std::string _video_file, int mode, uint32_t select_frames
 		}
 		else if(mode == 3)
 		{
-			if(frame_data_size >= 11520000)
+			if(frame_data_size >= 11520000 && select_frames > 50)
 			{
 				select_frames = 50;
 				printf("Select frame set to 50! [%dx%d]\n",pCodecCtx->width, pCodecCtx->height);
